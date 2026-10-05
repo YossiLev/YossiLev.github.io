@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BBO K-space Phase Matching Map</title>
+<style>
+body{font-family:Arial,sans-serif;margin:18px;background:#f5f5f5;color:#222}
+h1{font-size:21px;margin:0 0 8px}.note{font-size:13px;color:#555;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:310px 1fr;gap:16px;align-items:start}
+.panel{background:white;border:1px solid #ccc;border-radius:8px;padding:12px}
+label{display:block;font-size:13px;margin:8px 0 3px}
+input,select,button{font-size:14px;padding:6px;box-sizing:border-box}
+input{width:100%}select{width:100%}button{width:100%;margin-top:12px;cursor:pointer}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+canvas{width:100%;max-width:760px;display:block;background:#111;border:1px solid #aaa}
+.small{font-size:12px;color:#555;line-height:1.35}
+#status{margin-top:8px;font-size:13px}.legend{display:flex;gap:14px;align-items:center;font-size:12px;margin-top:8px}
+.sw{width:15px;height:15px;border:1px solid #777;display:inline-block;vertical-align:middle}
+.red{background:#e33}.blue{background:#39f}.yellow{background:#ffdf00}
+@media(max-width:800px){.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<h1>BBO k-space phase-matching map</h1>
+<div class="note">
+For each signal K-vector in the displayed plane, the idler is set by
+K<sub>i</sub> = K<sub>p</sub> − K<sub>s</sub>. The program solves the BBO
+dispersion relation numerically for λs and λi, then displays
+Δω = ωp − ωs − ωi.
+</div>
+
+<div class="grid">
+<section class="panel">
+<label>Pump wavelength λp (nm)</label>
+<input id="pumpLambda" type="number" value="405" step="1">
+
+<label>Pump propagation angle θp from optic axis z (degrees)</label>
+<input id="pumpTheta" type="number" value="29.0" step="0.1">
+
+<label>Pump polarization</label>
+<select id="pumpPol"><option value="e">extraordinary (e)</option><option value="o">ordinary (o)</option></select>
+
+<label>Signal polarization</label>
+<select id="sigPol"><option value="o">ordinary (o)</option><option value="e">extraordinary (e)</option></select>
+
+<label>Idler polarization</label>
+<select id="idlPol"><option value="o">ordinary (o)</option><option value="e">extraordinary (e)</option></select>
+
+<label>Displayed plane</label>
+<select id="plane">
+<option value="xz">kx–kz (ky = 0)</option>
+<option value="xy">kx–ky (kz = fixed)</option>
+<option value="yz">ky–kz (kx = 0)</option>
+</select>
+
+<div class="row">
+<div><label>Grid N</label><input id="N" type="number" value="500" min="80" max="900" step="20"></div>
+<div><label>Range (fraction of Kp)</label><input id="range" type="number" value="1.35" min=".2" max="3" step=".05"></div>
+</div>
+
+<label>Zero / yellow tolerance |Δω| / ωp</label>
+<input id="tol" type="number" value="0.0005" min="0.00001" max=".05" step="0.00001">
+
+<label>Crystal temperature (°C)</label>
+<input id="temp" type="number" value="20" step="1">
+
+<button id="run">Generate phase-matching map</button>
+<button id="download" type="button">Save map as PNG</button>
+
+<div class="small" style="margin-top:12px">
+BBO Sellmeier model: standard room-temperature wavelength form, with a simple
+temperature option omitted from the index model (temperature is displayed only
+for bookkeeping). λ is in μm. The map is an ideal infinite-crystal kinematic
+map; nonlinear coupling and finite-length sinc weighting are not included yet.
+</div>
+<div id="status"></div>
+<div class="legend">
+<span><i class="sw red"></i> Δω &gt; 0</span>
+<span><i class="sw yellow"></i> Δω ≈ 0</span>
+<span><i class="sw blue"></i> Δω &lt; 0</span>
+</div>
+</section>
+
+<section class="panel">
+<canvas id="map" width="900" height="700"></canvas>
+<div id="readout" class="small" style="margin-top:8px">Click the map to inspect a pixel.</div>
+</section>
+</div>
+
+<script>
+(() => {
+"use strict";
+
+/*
+ BBO Sellmeier equations (λ in μm):
+ no² = 2.7359 + 0.01878/(λ² - 0.01822) - 0.01354 λ²
+ ne² = 2.3753 + 0.01224/(λ² - 0.01667) - 0.01516 λ²
+
+ These are the commonly used Eimerl-type room-temperature coefficients.
+ The equations are used here over their practical transparent range.
+*/
+
+const c = 299792458;
+const pi = Math.PI;
+
+function noBBO(lam) {
+  const x=lam*lam;
+  return Math.sqrt(2.7359 + 0.01878/(x-0.01822) - 0.01354*x);
+}
+function neBBO(lam) {
+  const x=lam*lam;
+  return Math.sqrt(2.3753 + 0.01224/(x-0.01667) - 0.01516*x);
+}
+
+function validLambda(lam) {
+  return Number.isFinite(lam) && lam>0.20 && lam<5.0;
+}
+
+/* K in rad/m. λ in μm. */
+function Ko(lam) {
+  return 2*pi*noBBO(lam)/(lam*1e-6);
+}
+function KeMag(lam, theta) {
+  // theta = angle between K and optic axis z
+  const no=noBBO(lam), ne=neBBO(lam);
+  const invn2=(Math.cos(theta)**2)/(no*no)+(Math.sin(theta)**2)/(ne*ne);
+  const neff=1/Math.sqrt(invn2);
+  return 2*pi*neff/(lam*1e-6);
+}
+
+/*
+ For a fixed vector K, ordinary root:
+ K = Ko(λ)
+
+ Extraordinary root:
+ K = KeMag(λ,theta)
+
+ Bisection is robust. The transparent optical interval is bounded here
+ to 0.20–4.0 μm; callers use physically relevant K ranges.
+*/
+function bisectRoot(fn, lo, hi, target) {
+  let flo=fn(lo)-target, fhi=fn(hi)-target;
+  if (!Number.isFinite(flo)||!Number.isFinite(fhi)||flo*fhi>0) return NaN;
+  for(let i=0;i<55;i++){
+    const mid=(lo+hi)/2, fm=fn(mid)-target;
+    if(!Number.isFinite(fm)) return NaN;
+    if(Math.abs(fm)/Math.max(target,1)<1e-11) return mid;
+    if(flo*fm<=0){hi=mid;fhi=fm}else{lo=mid;flo=fm}
+  }
+  return (lo+hi)/2;
+}
+
+/* Scan for a bracket, avoiding Sellmeier poles. */
+function solveLambda(K, pol, theta) {
+  if(!(K>0)) return NaN;
+  const fn = pol==="o" ? Ko : (x)=>KeMag(x,theta);
+  const lo=0.205, hi=4.0;
+  let prev=lo, fp=fn(prev)-K;
+  const steps=220;
+  for(let j=1;j<=steps;j++){
+    const x=lo+(hi-lo)*j/steps;
+    let fx;
+    try{fx=fn(x)-K}catch(e){fx=NaN}
+    if(Number.isFinite(fp)&&Number.isFinite(fx)&&fp*fx<=0)
+      return bisectRoot(fn,prev,x,K);
+    prev=x; fp=fx;
+  }
+  return NaN;
+}
+
+function omegaFromK(kx,ky,kz,pol) {
+  const K=Math.hypot(kx,ky,kz);
+  if(!(K>0)) return NaN;
+  const theta=Math.acos(Math.max(-1,Math.min(1,kz/K)));
+  const lam=solveLambda(K,pol,theta);
+  if(!validLambda(lam)) return NaN;
+  return 2*pi*c/(lam*1e-6);
+}
+
+function refrIndexAtPump(lam,pol,theta) {
+  return pol==="o" ? noBBO(lam) :
+    1/Math.sqrt(Math.cos(theta)**2/noBBO(lam)**2+
+                Math.sin(theta)**2/neBBO(lam)**2);
+}
+
+const canvas=document.getElementById("map"), ctx=canvas.getContext("2d");
+const status=document.getElementById("status");
+const readout=document.getElementById("readout");
+let lastMap=null;
+
+function params(){
+  return {
+    lp:+document.getElementById("pumpLambda").value,
+    tp:+document.getElementById("pumpTheta").value*pi/180,
+    pp:document.getElementById("pumpPol").value,
+    sp:document.getElementById("sigPol").value,
+    ip:document.getElementById("idlPol").value,
+    plane:document.getElementById("plane").value,
+    N:Math.max(80,Math.min(900,+document.getElementById("N").value|0)),
+    range:+document.getElementById("range").value,
+    tol:+document.getElementById("tol").value
+  };
+}
+
+function colorFor(q,tol){
+  if(!Number.isFinite(q)) return [18,18,18];
+  const x=q;
+  if(Math.abs(x)<=tol) return [255,222,0];
+  // Smooth red/blue saturation, symmetric around zero.
+  const s=Math.min(1,Math.abs(x)/(tol*20));
+  if(x>0) return [Math.round(55+200*s),Math.round(25+40*(1-s)),Math.round(25+30*(1-s))];
+  return [30,Math.round(80+120*s),Math.round(170+80*s)];
+}
+
+function drawAxes(p,Kp,maxK,ox=0,oy=0,side=canvas.width){
+  ctx.strokeStyle="rgba(220,220,220,.55)"; ctx.lineWidth=1;
+  ctx.beginPath();
+  ctx.moveTo(ox,oy+side/2+.5); ctx.lineTo(ox+side,oy+side/2+.5);
+  ctx.moveTo(ox+side/2+.5,oy); ctx.lineTo(ox+side/2+.5,oy+side);
+  ctx.stroke();
+  ctx.fillStyle="#fff"; ctx.font="14px Arial";
+  let a,b;
+  if(p.plane==="xz"){a="kx / Kp";b="kz / Kp";}
+  else if(p.plane==="xy"){a="kx / Kp";b="ky / Kp";}
+  else {a="ky / Kp";b="kz / Kp";}
+  ctx.fillText(a,Math.max(4,ox+side-75),oy+side/2-8);
+  ctx.fillText(b,ox+side/2+8,Math.max(16,oy+16));
+  let px,py;
+  if(p.plane==="xz"){px=Kp.x;py=Kp.z;}
+  else if(p.plane==="xy"){px=Kp.x;py=Kp.y;}
+  else {px=Kp.y;py=Kp.z;}
+  const sx=ox+(px/maxK+1)*side/2, sy=oy+(1-py/maxK)*side/2;
+  if(sx>=ox&&sx<=ox+side&&sy>=oy&&sy<=oy+side){
+    ctx.fillStyle="#fff"; ctx.beginPath(); ctx.arc(sx,sy,5,0,2*pi); ctx.fill();
+    ctx.fillText("pump",Math.min(canvas.width-55,sx+8),Math.max(18,sy-8));
+  }
+}
+
+function run(){
+  const p=params();
+  if(!(p.lp>200&&p.lp<4000&&p.N>=80&&p.range>0)){
+    status.textContent="Please check the pump wavelength, grid and range.";
+    return;
+  }
+  status.textContent="Calculating…";
+  setTimeout(()=>{
+    const lp=p.lp*1e-3;
+    const th=p.tp;
+    const np=refrIndexAtPump(lp,p.pp,th);
+    const KpMag=2*pi*np/(lp*1e-6);
+    const Kp={x:KpMag*Math.sin(th),y:0,z:KpMag*Math.cos(th)};
+    const N=p.N, maxK=p.range*KpMag;
+    const img=ctx.createImageData(N,N);
+    const data=img.data;
+    const vals=new Float64Array(N*N);
+
+    let finite=0, matched=0;
+    const wp=2*pi*c/(lp*1e-6);
+
+    for(let j=0;j<N;j++){
+      const v=1-(2*j)/(N-1);
+      for(let i=0;i<N;i++){
+        const u=-1+(2*i)/(N-1);
+        let kx=0,ky=0,kz=0;
+        if(p.plane==="xz"){
+          kx=u*maxK;kz=v*maxK;ky=0;
+        } else if(p.plane==="xy"){
+          kx=u*maxK;ky=v*maxK;kz=0;
+        } else {
+          ky=u*maxK;kz=v*maxK;kx=0;
+        }
+
+        const kix=Kp.x-kx, kiy=Kp.y-ky, kiz=Kp.z-kz;
+        const ws=omegaFromK(kx,ky,kz,p.sp);
+        const wi=omegaFromK(kix,kiy,kiz,p.ip);
+        const q=(wp-ws-wi)/wp;
+        const idx=j*N+i;
+        vals[idx]=q;
+
+        const col=colorFor(q,p.tol);
+        const di=idx*4;
+        data[di]=col[0];data[di+1]=col[1];data[di+2]=col[2];data[di+3]=255;
+        if(Number.isFinite(q)){finite++;if(Math.abs(q)<=p.tol)matched++}
+      }
+    }
+
+    // Draw low-resolution calculation onto canvas, preserving a useful square aspect.
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    const off=document.createElement("canvas");off.width=N;off.height=N;
+    off.getContext("2d").putImageData(img,0,0);
+    ctx.imageSmoothingEnabled=false;
+    const side=Math.min(canvas.width,canvas.height)-70;
+    const ox=(canvas.width-side)/2, oy=(canvas.height-side)/2;
+    ctx.drawImage(off,ox,oy,side,side);
+
+    drawAxes(p,Kp,maxK,ox,oy,side);
+
+    lastMap={p,Kp,KpMag,wp,maxK,N,ox,oy,side,vals};
+
+    status.textContent=`Done. Valid pixels: ${finite}/${N*N}. Yellow pixels: ${matched}. `+
+      `Pump K = ${KpMag.toExponential(5)} rad/m.`;
+  },20);
+}
+
+canvas.addEventListener("click",(ev)=>{
+  if(!lastMap)return;
+  const r=canvas.getBoundingClientRect();
+  const x=(ev.clientX-r.left)*canvas.width/r.width;
+  const y=(ev.clientY-r.top)*canvas.height/r.height;
+  const m=lastMap;
+  if(x<m.ox||x>m.ox+m.side||y<m.oy||y>m.oy+m.side)return;
+  const i=Math.max(0,Math.min(m.N-1,Math.round((x-m.ox)/m.side*(m.N-1))));
+  const j=Math.max(0,Math.min(m.N-1,Math.round((y-m.oy)/m.side*(m.N-1))));
+  const u=-1+2*i/(m.N-1), v=1-2*j/(m.N-1);
+  let kx=0,ky=0,kz=0;
+  if(m.p.plane==="xz"){kx=u*m.maxK;kz=v*m.maxK}
+  else if(m.p.plane==="xy"){kx=u*m.maxK;ky=v*m.maxK}
+  else {ky=u*m.maxK;kz=v*m.maxK}
+  const kix=m.Kp.x-kx,kiy=m.Kp.y-ky,kiz=m.Kp.z-kz;
+  const ws=omegaFromK(kx,ky,kz,m.p.sp), wi=omegaFromK(kix,kiy,kiz,m.p.ip);
+  const q=m.vals[j*m.N+i];
+  const fs=ws/(2*pi),fi=wi/(2*pi),fp=m.wp/(2*pi);
+  const nm=x=>Number.isFinite(x)?(x*1e9).toFixed(2):"—";
+  readout.innerHTML=
+    `Signal K: (${kx.toExponential(4)}, ${ky.toExponential(4)}, ${kz.toExponential(4)}) rad/m<br>`+
+    `Idler K: (${kix.toExponential(4)}, ${kiy.toExponential(4)}, ${kiz.toExponential(4)}) rad/m<br>`+
+    `f<sub>p</sub> = ${(fp/1e12).toFixed(6)} THz, `+
+    `f<sub>s</sub> = ${(fs/1e12).toFixed(6)} THz, `+
+    `f<sub>i</sub> = ${(fi/1e12).toFixed(6)} THz<br>`+
+    `Δf/fp = ${Number.isFinite(q)?q.toExponential(5):"—"}; `+
+    `λs = ${nm(c/fs)} nm, λi = ${nm(c/fi)} nm`;
+});
+
+document.getElementById("run").addEventListener("click",run);
+document.getElementById("download").addEventListener("click",()=>{
+  const a=document.createElement("a");a.download="bbo_phase_matching_map.png";
+  a.href=canvas.toDataURL("image/png");a.click();
+});
+run();
+})();
+</script>
+</body>
+</html>
